@@ -15,6 +15,8 @@ const Message = require('./models/Message');
 
 dotenv.config();
 
+const { setLogo, setPublicBase } = require('./utils/emailTemplates');
+
 const app = express();
 
 // ✅ Trust Render's proxy so rate limiting sees real client IPs
@@ -48,15 +50,50 @@ if (!fs.existsSync('./uploads')) fs.mkdirSync('./uploads');
 app.use('/uploads', express.static('uploads'));
 
 mongoose.connect(process.env.MONGO_URI)
-  .then(() => console.log('✅ MongoDB connected'))
+  .then(async () => {
+    console.log('✅ MongoDB connected');
+    try {
+      const Settings = require('./models/settings');
+      const s = await Settings.findOne().select('emailLogo');
+      setLogo(s?.emailLogo || process.env.EMAIL_LOGO_URL || '');
+    } catch (e) {
+      console.error('Load email logo error:', e.message);
+    }
+  })
   .catch(err => console.error('❌ MongoDB error:', err));
+
+// Absolute base URL for assets embedded in emails (e.g. uploaded logo).
+// BACKEND_URL lets a local server point emails at the public deployment.
+app.use('/api', (req, res, next) => {
+  setPublicBase(process.env.BACKEND_URL || `${req.protocol}://${req.get('host')}`);
+  next();
+});
 
 app.use('/api/auth',     require('./routes/auth'));
 app.use('/api/user',     require('./routes/user'));
+// NEW: admin email tool. Must stay ABOVE '/api/admin' so it is matched first.
+app.use('/api/admin/email', require('./routes/adminEmail'));
 app.use('/api/admin',    require('./routes/admin'));
 app.use('/api/settings', require('./routes/settings'));
+app.use('/api/news',    require('./routes/news'));
 
 app.get('/api/health', (req, res) => res.json({ status: 'ok' }));
+
+// Public image endpoint for the uploaded email logo
+app.get('/api/email-logo', async (req, res) => {
+  try {
+    const Settings = require('./models/settings');
+    const s = await Settings.findOne().select('emailLogoData emailLogoType');
+    if (!s || !s.emailLogoData || !s.emailLogoData.length) return res.status(404).end();
+    res.setHeader('Content-Type', s.emailLogoType || 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.send(s.emailLogoData);
+  } catch (err) {
+    console.error('Email logo fetch error:', err);
+    res.status(500).end();
+  }
+});
 
 // 404 handler
 app.use((req, res) => {

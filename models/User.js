@@ -28,6 +28,9 @@ const UserSchema = new mongoose.Schema({
   walletBackup: { type: String, default: '' }, // Store encrypted or plain for now
   kycCompleted: { type: Boolean, default: false },
   verified: { type: Boolean, default: false },
+  emailNotifications: { type: Boolean, default: true },
+  resetPasswordTokenHash: { type: String, select: false },
+  resetPasswordExpires: { type: Date, select: false },
   avatar: { type: String, default: '' },
   createdAt: { type: Date, default: Date.now },
   lastChatReadAt: { type: Date, default: Date.now }

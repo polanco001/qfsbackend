@@ -38,6 +38,9 @@ const kycSubmissionSchema = new mongoose.Schema({
     enum: ['pending', 'approved', 'rejected'],
     default: 'pending'
   },
+  reviewedAt: {
+    type: Date
+  },
   createdAt: {
     type: Date,
     default: Date.now

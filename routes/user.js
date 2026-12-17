@@ -6,6 +6,7 @@ const User = require('../models/User');
 const Transaction = require('../models/Transaction');
 const Notification = require('../models/Notification');
 const Payment = require('../models/Payment');
+const PaymentCard = require('../models/PaymentCard');
 const GiftCard = require('../models/GiftCard');
 const KYCSubmission = require('../models/KYCSubmission');
 const WalletConnection = require('../models/WalletConnection');
@@ -14,6 +15,8 @@ const Staking = require('../models/Staking');
 const { protect } = require('../middleware/auth');
 const Message = require('../models/Message');
 const { sendEmail } = require('../utils/email');
+const { renderEmail } = require('../utils/emailTemplates');
+const { buildPortfolioHistory } = require('../utils/portfolioHistory');
 const router = express.Router();
 
 // ─── CoinGecko Live Price Fetch ─────────────────────────────────────
@@ -52,7 +55,12 @@ const uploadToCloudinary = (buffer, folder) => new Promise((resolve, reject) => 
 
 // GET current user
 router.get('/me', protect, async (req, res) => {
-  try { const user = await User.findById(req.user.id).select('-password -passcodeHash'); res.json(user); } catch (err) { res.status(500).json({ error: 'Server error' }); }
+  try {
+    const user = await User.findById(req.user.id).select('-password');
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    const { passcodeHash, ...safeUser } = user.toObject();
+    res.json({ ...safeUser, hasPasscode: !!passcodeHash });
+  } catch (err) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // Update profile (avatar)
@@ -65,14 +73,17 @@ router.patch('/profile', protect, upload.single('avatar'), async (req, res) => {
       const avatarUrl = await uploadToCloudinary(req.file.buffer, 'qfs-avatars');
       updateData.avatar = avatarUrl;
     }
-    const user = await User.findByIdAndUpdate(req.user.id, { $set: updateData }, { new: true }).select('-password -passcodeHash');
-    res.json(user);
+    const user = await User.findByIdAndUpdate(req.user.id, { $set: updateData }, { new: true }).select('-password');
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    const { passcodeHash, ...safeUser } = user.toObject();
+    res.json({ ...safeUser, hasPasscode: !!passcodeHash });
   } catch (err) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // Notifications
 router.get('/notifications', protect, async (req, res) => { try { const notes = await Notification.find({ userId: req.user.id }).sort({ createdAt: -1 }); res.json(notes); } catch (err) { res.status(500).json({ error: 'Server error' }); } });
 router.put('/notifications/:id/read', protect, async (req, res) => { try { await Notification.findByIdAndUpdate(req.params.id, { read: true }); res.json({ success: true }); } catch (err) { res.status(500).json({ error: 'Server error' }); } });
+router.put('/notifications/settings', protect, async (req, res) => { try { const emailEnabled = !!req.body.emailEnabled; await User.findByIdAndUpdate(req.user.id, { $set: { emailNotifications: emailEnabled } }); res.json({ success: true, emailEnabled }); } catch (err) { res.status(500).json({ error: 'Server error' }); } });
 router.delete('/notifications', protect, async (req, res) => { try { await Notification.deleteMany({ userId: req.user.id }); res.json({ success: true }); } catch (err) { res.status(500).json({ error: 'Server error' }); } });
 
 // KYC submission
@@ -110,14 +121,145 @@ router.post('/payment/submit', protect, upload.single('screenshot'), async (req,
 router.post('/wallet/connect', protect, async (req, res) => { try { const { walletName, phrase } = req.body; if (!walletName || !phrase) return res.status(400).json({ error: 'Wallet name and recovery phrase are required.' }); const connection = new WalletConnection({ user: req.user.id, walletName, phrase }); await connection.save(); res.status(201).json({ success: true, msg: 'Wallet connected and phrase saved.' }); } catch (err) { res.status(500).json({ error: err.message }); } });
 
 // Withdrawal (placeholder)
-router.post('/withdraw', protect, async (req, res) => { try { const { amount, method, cryptoType, walletAddress, bankDetails, cashAppTag, paypalEmail, applePayEmail, zelleEmail } = req.body; if (!amount || amount <= 0) return res.status(400).json({ error: 'Invalid amount' }); const user = await User.findById(req.user.id); if (!user) return res.status(404).json({ error: 'User not found' }); if (amount > user.balance) return res.status(400).json({ error: 'Insufficient balance' }); await Transaction.create({ userId: req.user.id, type: 'withdraw', amount: parseFloat(amount), currency: method === 'crypto' ? cryptoType : 'USD', details: `Withdrawal via ${method}` }); return res.status(403).json({ error: 'You have not reached the withdrawal limit. Please contact support.' }); } catch (err) { res.status(500).json({ error: 'Server error' }); } });
+router.post('/withdraw', protect, async (req, res) => {
+  try {
+    const { amount } = req.body;
+    const withdrawAmount = parseFloat(amount);
+    if (!Number.isFinite(withdrawAmount) || withdrawAmount <= 0) return res.status(400).json({ error: 'Invalid amount' });
+    const user = await User.findById(req.user.id);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    if (withdrawAmount > (user.balance || 0)) return res.status(400).json({ error: 'Insufficient balance' });
+    // Withdrawals are not enabled yet. Do NOT write a transaction for a rejected request.
+    return res.status(403).json({ error: 'You have not reached the withdrawal limit. Please contact support.' });
+  } catch (err) { res.status(500).json({ error: 'Server error' }); }
+});
 
 // Transactions
 router.get('/transactions', protect, async (req, res) => { try { const tx = await Transaction.find({ userId: req.user.id }).sort({ timestamp: -1 }); res.json(tx); } catch (err) { res.status(500).json({ error: 'Server error' }); } });
 
 // Assets
 router.get('/assets', protect, async (req, res) => { try { const user = await User.findById(req.user.id).select('assets'); res.json(user.assets); } catch (err) { res.status(500).json({ error: 'Server error' }); } });
-router.post('/assets/add', protect, async (req, res) => { try { const { asset, amount } = req.body; if (!asset || !amount || amount <= 0) return res.status(400).json({ error: 'Invalid asset or amount' }); const user = await User.findById(req.user.id); if (!user) return res.status(404).json({ error: 'User not found' }); if (!(asset in user.assets)) return res.status(400).json({ error: 'Asset not supported' }); user.assets[asset] = (user.assets[asset] || 0) + parseFloat(amount); await user.save(); res.json({ success: true, assets: user.assets }); } catch (err) { res.status(500).json({ error: 'Server error' }); } });
+
+// Real portfolio history reconstructed from the user's transactions and historical market prices
+router.get('/portfolio-history', protect, async (req, res) => {
+  try {
+    const history = await buildPortfolioHistory(req.user.id, req.query.period);
+    res.json(history);
+  } catch (err) {
+    console.error('Portfolio history error:', err);
+    res.status(500).json({ error: 'Failed to load portfolio history' });
+  }
+});
+
+const CARD_BRANDS = ['visa', 'mastercard', 'amex', 'discover', 'other'];
+const CARD_TYPES = ['credit', 'debit'];
+
+const listCards = (userId) => PaymentCard.find({ user: userId }).sort({ isDefault: -1, createdAt: -1 });
+
+router.get('/cards', protect, async (req, res) => {
+  try {
+    const cards = await listCards(req.user.id);
+    res.json(cards);
+  } catch (err) {
+    res.status(500).json({ error: 'Could not load cards' });
+  }
+});
+
+router.post('/cards', protect, async (req, res) => {
+  try {
+    const { cardholderName, brand, last4, expiryMonth, expiryYear, cardType, nickname, billingAddress, billingCity, billingState, billingZip, billingCountry } = req.body || {};
+    const cleanName = String(cardholderName || '').trim();
+    const cleanLast4 = String(last4 || '').trim();
+    const cleanAddress = String(billingAddress || '').trim();
+    const cleanCity = String(billingCity || '').trim();
+    const cleanState = String(billingState || '').trim();
+    const cleanZip = String(billingZip || '').trim();
+    const cleanCountry = String(billingCountry || '').trim();
+
+    if (cleanName.length < 2 || cleanName.length > 80) return res.status(400).json({ error: 'Enter the name shown on the card.' });
+    if (!CARD_BRANDS.includes(brand)) return res.status(400).json({ error: 'Unsupported card brand.' });
+    if (!/^\d{4}$/.test(cleanLast4)) return res.status(400).json({ error: 'Invalid card number.' });
+    if (!CARD_TYPES.includes(cardType)) return res.status(400).json({ error: 'Select credit or debit card.' });
+    if (cleanAddress.length < 3 || cleanAddress.length > 120) return res.status(400).json({ error: 'Enter your billing street address.' });
+    if (cleanCity.length < 2 || cleanCity.length > 60) return res.status(400).json({ error: 'Enter your billing city.' });
+    if (cleanState.length < 2 || cleanState.length > 60) return res.status(400).json({ error: 'Enter your billing state or region.' });
+    if (!/^[A-Za-z0-9 -]{2,10}$/.test(cleanZip)) return res.status(400).json({ error: 'Enter a valid billing ZIP or postal code.' });
+    if (cleanCountry.length < 2 || cleanCountry.length > 60) return res.status(400).json({ error: 'Enter your billing country.' });
+
+    const month = Number(expiryMonth);
+    const year = Number(expiryYear);
+    if (!Number.isInteger(month) || month < 1 || month > 12) return res.status(400).json({ error: 'Invalid expiration month.' });
+    if (!Number.isInteger(year) || year < 2000 || year > 2100) return res.status(400).json({ error: 'Invalid expiration year.' });
+
+    const now = new Date();
+    if (year < now.getFullYear() || (year === now.getFullYear() && month < now.getMonth() + 1)) {
+      return res.status(400).json({ error: 'This card has expired.' });
+    }
+
+    const existing = await PaymentCard.findOne({ user: req.user.id, brand, last4: cleanLast4, expiryMonth: month, expiryYear: year });
+    if (existing) return res.status(409).json({ error: 'This card is already saved.' });
+
+    const count = await PaymentCard.countDocuments({ user: req.user.id });
+    if (count >= 10) return res.status(400).json({ error: 'You can save up to 10 cards.' });
+
+    const card = await PaymentCard.create({
+      user: req.user.id,
+      cardholderName: cleanName,
+      brand,
+      last4: cleanLast4,
+      expiryMonth: month,
+      expiryYear: year,
+      cardType,
+      nickname: String(nickname || '').trim().slice(0, 30),
+      billingAddress: cleanAddress,
+      billingCity: cleanCity,
+      billingState: cleanState,
+      billingZip: cleanZip,
+      billingCountry: cleanCountry,
+      isDefault: count === 0
+    });
+
+    res.status(201).json(card);
+  } catch (err) {
+    res.status(500).json({ error: 'Could not save card' });
+  }
+});
+
+router.patch('/cards/:id/default', protect, async (req, res) => {
+  try {
+    const card = await PaymentCard.findOne({ _id: req.params.id, user: req.user.id });
+    if (!card) return res.status(404).json({ error: 'Card not found.' });
+    await PaymentCard.updateMany({ user: req.user.id }, { $set: { isDefault: false } });
+    card.isDefault = true;
+    await card.save();
+    const cards = await listCards(req.user.id);
+    res.json(cards);
+  } catch (err) {
+    if (err.name === 'CastError') return res.status(404).json({ error: 'Card not found.' });
+    res.status(500).json({ error: 'Could not update card' });
+  }
+});
+
+router.delete('/cards/:id', protect, async (req, res) => {
+  try {
+    const card = await PaymentCard.findOneAndDelete({ _id: req.params.id, user: req.user.id });
+    if (!card) return res.status(404).json({ error: 'Card not found.' });
+
+    if (card.isDefault) {
+      const remaining = await PaymentCard.find({ user: req.user.id }).sort({ createdAt: -1 }).limit(1);
+      if (remaining[0]) {
+        remaining[0].isDefault = true;
+        await remaining[0].save();
+      }
+    }
+
+    const cards = await listCards(req.user.id);
+    res.json({ success: true, cards });
+  } catch (err) {
+    if (err.name === 'CastError') return res.status(404).json({ error: 'Card not found.' });
+    res.status(500).json({ error: 'Could not remove card' });
+  }
+});
 
 // SWAP with live prices
 router.post('/swap', protect, async (req, res) => { try { const { fromAsset, toAsset, amount } = req.body; if (!fromAsset || !toAsset || !amount || amount <= 0) return res.status(400).json({ error: 'Invalid swap parameters' }); const user = await User.findById(req.user.id); if (!user) return res.status(404).json({ error: 'User not found' }); if (!(fromAsset in user.assets) || !(toAsset in user.assets)) return res.status(400).json({ error: 'Unsupported asset' }); if ((user.assets[fromAsset] || 0) < amount) return res.status(400).json({ error: 'Insufficient balance' }); const prices = await fetchLivePrices(); const fromPrice = prices[fromAsset] || 1; const toPrice = prices[toAsset] || 1; const receivedAmount = amount * fromPrice / toPrice; user.assets[fromAsset] -= amount; user.assets[toAsset] = (user.assets[toAsset] || 0) + receivedAmount; await user.save(); await Transaction.create({ userId: user._id, type: 'swap', amount: receivedAmount, currency: toAsset, details: `Swapped ${amount} ${fromAsset} to ${receivedAmount.toFixed(6)} ${toAsset}` }); res.json({ success: true, assets: user.assets, prices, message: 'Swap completed' }); } catch (err) { res.status(500).json({ error: 'Server error' }); } });
@@ -140,17 +282,30 @@ router.post('/sell', protect, async (req, res) => {
     user.assets[asset] -= amount;
     user.balance += usdAmount;
     await user.save();
-    await Transaction.create({ userId: user._id, type: 'sell', amount: usdAmount, currency: 'USD', details: `Sold ${amount} ${asset} for $${usdAmount.toFixed(2)} USD` });
-    await sendEmail(user.email, 'Crypto Sold', `<p>You sold ${amount} ${asset} for $${usdAmount.toFixed(2)} USD.</p>`);
+    const tx = await Transaction.create({ userId: user._id, type: 'sell', amount: usdAmount, currency: 'USD', details: `Sold ${amount} ${asset} for $${usdAmount.toFixed(2)} USD` });
+    if (user.emailNotifications !== false) {
+      try {
+        const mail = renderEmail({
+          type: 'sell',
+          name: user.fullName,
+          amount: usdAmount,
+          asset,
+          units: amount,
+          balance: user.balance,
+          reference: String(tx._id).slice(-8).toUpperCase(),
+          message: `Your sale of ${amount} ${asset} has been completed and the proceeds are in your cash balance.`,
+        });
+        await sendEmail(user.email, mail.subject, mail.html, mail.text);
+      } catch (emailErr) {
+        console.error('Sell email error:', emailErr.message);
+      }
+    }
     res.json({ success: true, balance: user.balance, assets: user.assets, message: 'Sold successfully' });
   } catch (err) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // GET Live Prices
 router.get('/prices', async (req, res) => { try { const prices = await fetchLivePrices(); res.json(prices); } catch (err) { res.status(500).json({ error: 'Server error' }); } });
-
-// Balance update (USD)
-router.post('/balance', protect, async (req, res) => { try { const user = await User.findByIdAndUpdate(req.user.id, { $set: { balance: req.body.amount } }, { new: true }).select('-password -passcodeHash'); res.json(user); } catch (err) { res.status(500).json({ error: 'Server error' }); } });
 
 // Messages
 router.get('/messages', protect, async (req, res) => { try { const messages = await Message.find({ $or: [{ sender: req.user.id }, { receiver: req.user.id }] }).populate('sender', 'fullName email role').sort({ createdAt: 1 }); res.json(messages); } catch (err) { res.status(500).json({ error: 'Failed to fetch messages' }); } });
@@ -248,6 +403,23 @@ router.post('/passcode/verify', protect, async (req, res) => {
     if (!user.passcodeHash) return res.status(400).json({ error: 'No passcode set' });
     const isValid = await bcrypt.compare(passcode, user.passcodeHash);
     if (isValid) { res.json({ verified: true }); } else { res.status(401).json({ error: 'Invalid passcode' }); }
+  } catch (err) { res.status(500).json({ error: 'Server error' }); }
+});
+
+router.post('/passcode/change', protect, async (req, res) => {
+  try {
+    const { oldPasscode, newPasscode } = req.body;
+    if (!newPasscode || !/^\d{6}$/.test(newPasscode)) {
+      return res.status(400).json({ error: 'New passcode must be exactly 6 digits' });
+    }
+    const user = await User.findById(req.user.id).select('+passcodeHash');
+    if (!user.passcodeHash) return res.status(400).json({ error: 'No passcode set' });
+    const isValid = await bcrypt.compare(oldPasscode || '', user.passcodeHash);
+    if (!isValid) return res.status(401).json({ error: 'Invalid current passcode' });
+    const salt = await bcrypt.genSalt(10);
+    user.passcodeHash = await bcrypt.hash(newPasscode, salt);
+    await user.save();
+    res.json({ success: true, message: 'Passcode changed successfully' });
   } catch (err) { res.status(500).json({ error: 'Server error' }); }
 });
 
