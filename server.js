@@ -17,6 +17,19 @@ dotenv.config();
 
 const { setLogo, setPublicBase } = require('./utils/emailTemplates');
 
+const defaultOrigins = [
+  'https://qfsledger-pyy7.onrender.com',
+  'https://qfsfrontend.onrender.com',
+  'https://qfsworldvault.site',
+  'https://www.qfsworldvault.site',
+  'http://localhost:5173'
+];
+const extraOrigins = String(process.env.FRONTEND_URLS || '')
+  .split(',')
+  .map((origin) => origin.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+const allowedOrigins = [...new Set([...defaultOrigins, ...extraOrigins])];
+
 const app = express();
 
 // ✅ Trust Render's proxy so rate limiting sees real client IPs
@@ -26,11 +39,7 @@ app.use(helmet());
 
 // ✅ CORS – allow your production frontend AND localhost
 app.use(cors({
-  origin: [
-    'https://qfsledger-pyy7.onrender.com',
-    'https://qfsworldvault.site',
-    'http://localhost:5173'
-  ],
+  origin: allowedOrigins,
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
 }));
@@ -111,11 +120,7 @@ const server = http.createServer(app);
 
 const io = socketIo(server, {
   cors: {
-    origin: [
-      'https://qfsledger-pyy7.onrender.com',
-      'https://qfsworldvault.site',
-      'http://localhost:5173'
-    ],
+    origin: allowedOrigins,
     methods: ['GET', 'POST']
   }
 });
