@@ -27,21 +27,108 @@ const PRICE_IDS = {
   MATIC: 'matic-network', SHIB: 'shiba-inu'
 };
 
+const FALLBACK_PRICES = {
+  BTC: 45344, ETH: 1451.34, SOL: 56.54, USDT: 0.9988, ADA: 0.1293,
+  XRP: 0.7731, DOGE: 0.0463, BNB: 438.75, LTC: 41.05, DOT: 0.5816,
+  TRX: 0.2792, LINK: 7.55, MATIC: 0.1262, SHIB: 0.00000322
+};
+const PRICE_CACHE_MS = 60 * 1000;
+const PRICE_TIMEOUT_MS = 5000;
 let cachedPrices = {};
 let lastFetchTime = 0;
+let pricesInFlight = null;
+
+const isPositivePrice = (value) => Number.isFinite(value) && value > 0;
+
+const fetchJsonWithTimeout = async (url, options = {}, timeoutMs = PRICE_TIMEOUT_MS) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const fetchCoinbasePrices = async () => {
+  const data = await fetchJsonWithTimeout('https://api.coinbase.com/v2/exchange-rates?currency=USD', {
+    headers: { accept: 'application/json' }
+  });
+  const rates = data?.data?.rates || {};
+  const prices = {};
+  for (const symbol of Object.keys(PRICE_IDS)) {
+    const rate = Number(rates[symbol]);
+    if (isPositivePrice(rate)) prices[symbol] = 1 / rate;
+  }
+  return prices;
+};
+
+const fetchBinancePrices = async () => {
+  const data = await fetchJsonWithTimeout('https://api.binance.com/api/v3/ticker/price', {
+    headers: { accept: 'application/json' }
+  });
+  if (!Array.isArray(data)) return {};
+  const bySymbol = new Map(data.map((item) => [item.symbol, Number(item.price)]));
+  const prices = {};
+  for (const symbol of Object.keys(PRICE_IDS)) {
+    const price = bySymbol.get(`${symbol}USDT`);
+    if (isPositivePrice(price)) prices[symbol] = price;
+  }
+  return prices;
+};
+
+const fetchCoinGeckoPrices = async () => {
+  const ids = Object.values(PRICE_IDS).join(',');
+  const headers = { accept: 'application/json' };
+  if (process.env.COINGECKO_API_KEY) headers['x-cg-demo-api-key'] = process.env.COINGECKO_API_KEY;
+  const data = await fetchJsonWithTimeout(
+    `https://api.coingecko.com/api/v3/simple/price?ids=${ids}&vs_currencies=usd`,
+    { headers }
+  );
+  const prices = {};
+  for (const [symbol, id] of Object.entries(PRICE_IDS)) {
+    const price = Number(data?.[id]?.usd);
+    if (isPositivePrice(price)) prices[symbol] = price;
+  }
+  return prices;
+};
 
 const fetchLivePrices = async () => {
   const now = Date.now();
-  if (now - lastFetchTime < 60000 && Object.keys(cachedPrices).length > 0) return cachedPrices;
+  if (now - lastFetchTime < PRICE_CACHE_MS && Object.keys(cachedPrices).length > 0) return cachedPrices;
+  if (pricesInFlight) return pricesInFlight;
+
+  pricesInFlight = (async () => {
+    const providers = [fetchCoinbasePrices, fetchBinancePrices, fetchCoinGeckoPrices];
+    const results = await Promise.allSettled(providers.map((provider) => provider()));
+    const prices = { ...FALLBACK_PRICES };
+    let gotLivePrice = false;
+
+    results.forEach((result, index) => {
+      if (result.status === 'rejected') {
+        console.error(`Price provider ${providers[index].name} failed:`, result.reason?.message || result.reason);
+        return;
+      }
+      for (const [symbol, price] of Object.entries(result.value)) {
+        if (isPositivePrice(price)) {
+          prices[symbol] = price;
+          gotLivePrice = true;
+        }
+      }
+    });
+
+    cachedPrices = prices;
+    lastFetchTime = gotLivePrice ? Date.now() : Date.now() - (PRICE_CACHE_MS - 15000);
+    return cachedPrices;
+  })();
+
   try {
-    const ids = Object.values(PRICE_IDS).join(',');
-    const response = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${ids}&vs_currencies=usd`, { headers: { accept: 'application/json' } });
-    const data = await response.json();
-    const prices = {};
-    for (const [symbol, id] of Object.entries(PRICE_IDS)) prices[symbol] = data[id]?.usd || 0;
-    if (Object.values(prices).some(p => p > 0)) { cachedPrices = prices; lastFetchTime = now; return prices; }
-  } catch (err) { console.error('Error fetching live prices:', err); }
-  return cachedPrices || { BTC: 67000, ETH: 3500, SOL: 140, USDT: 1, ADA: 0.5, XRP: 0.5, DOGE: 0.15, BNB: 600, LTC: 80, DOT: 7, TRX: 0.12, LINK: 15, MATIC: 0.7, SHIB: 0.00002 };
+    return await pricesInFlight;
+  } finally {
+    pricesInFlight = null;
+  }
 };
 
 // ─── Cloudinary config ─────────────────────────────────────────────
