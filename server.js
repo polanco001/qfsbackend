@@ -30,6 +30,22 @@ const extraOrigins = String(process.env.FRONTEND_URLS || '')
   .filter(Boolean);
 const allowedOrigins = [...new Set([...defaultOrigins, ...extraOrigins])];
 
+const isAllowedOrigin = (origin) => {
+  if (!origin) return true;
+  const normalized = String(origin).trim().replace(/\/+$/, '');
+  if (allowedOrigins.includes(normalized)) return true;
+  try {
+    const url = new URL(normalized);
+    return url.protocol === 'https:' && (
+      url.hostname === 'qfsworldvault.site' ||
+      url.hostname.endsWith('.qfsworldvault.site') ||
+      url.hostname.endsWith('.onrender.com')
+    );
+  } catch {
+    return false;
+  }
+};
+
 const app = express();
 
 // ✅ Trust Render's proxy so rate limiting sees real client IPs
@@ -39,12 +55,13 @@ app.use(helmet());
 
 // ✅ CORS – allow your production frontend AND localhost
 app.use(cors({
-  origin: allowedOrigins,
+  origin: (origin, callback) => callback(null, isAllowedOrigin(origin)),
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
 }));
 
 app.use(express.json({ limit: '10kb' }));
+app.use(express.urlencoded({ extended: false, limit: '10kb' }));
 app.use(mongoSanitize());
 app.use(xss());
 
@@ -120,7 +137,7 @@ const server = http.createServer(app);
 
 const io = socketIo(server, {
   cors: {
-    origin: allowedOrigins,
+    origin: (origin, callback) => callback(null, isAllowedOrigin(origin)),
     methods: ['GET', 'POST']
   }
 });
