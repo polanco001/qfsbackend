@@ -244,9 +244,7 @@ const buildPortfolioHistory = async (userId, requestedPeriod) => {
   if (!user) throw new Error('User not found');
 
   const createdAt = new Date(user.createdAt || now).getTime();
-  const windowStart = period === 'All'
-    ? Math.max(createdAt, now - config.windowMs)
-    : now - config.windowMs;
+  const windowStart = Math.max(createdAt, now - config.windowMs);
 
   const [activeStakes, transactions] = await Promise.all([
     Staking.find({ user: userId, status: 'active' }).lean(),
